@@ -1,4 +1,5 @@
-const nodemailer = require('nodemailer');
+const axios = require('axios');
+const fs = require('fs');
 const pdfGenerator = require('./pdfGenerator');
 require('dotenv').config();
 
@@ -61,84 +62,36 @@ const getTickets = (booking) => (Array.isArray(booking.tickets) ? booking.ticket
 
 class EmailService {
   constructor() {
-    this.transporter = null;
-    this.initializeTransporter();
-  }
-
-  initializeTransporter() {
-    console.log('EMAIL_USER:', process.env.EMAIL_USER);
-    console.log('EMAIL_PASS:', process.env.EMAIL_PASS ? 'Present' : 'Missing');
-
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-      console.log(
-        'Email service is not configured. Set EMAIL_USER and EMAIL_PASS in the .env file.'
-      );
-      this.transporter = null;
-      return;
+    this.apiKey = process.env.BREVO_API_KEY;
+    this.senderEmail = process.env.BREVO_SENDER_EMAIL;
+    this.senderName = process.env.BREVO_SENDER_NAME || 'EventHub';
+    console.log('Brevo email service configured:', Boolean(this.apiKey && this.senderEmail));
+    if (!this.apiKey || !this.senderEmail) {
+      console.log('Set BREVO_API_KEY and BREVO_SENDER_EMAIL in Render Environment.');
     }
-
-    this.transporter = nodemailer.createTransport({
-      service: process.env.EMAIL_SERVICE || 'gmail',
-      auth: {
-        user: process.env.EMAIL_USER,
-        pass: process.env.EMAIL_PASS,
-      },
-      tls: {
-        rejectUnauthorized: false,
-      },
-      secure: false,
-      port: 587,
-    });
-
-    this.transporter.verify((error, success) => {
-      if (error) {
-        console.error('Email service error:', error.message);
-        console.log('Troubleshooting steps:');
-        console.log('1. Enable 2-factor authentication on your email account.');
-        console.log(
-          '2. Generate an app password and use it in EMAIL_PASS.'
-        );
-        console.log('3. Verify EMAIL_USER is the full email address.');
-
-        if (process.env.EMAIL_SERVICE === 'gmail' || !process.env.EMAIL_SERVICE) {
-          console.log('Trying alternative Gmail configuration...');
-          this.tryAlternativeGmailConfig();
-        }
-      } else {
-        console.log('Email service ready:', success);
-        console.log('Ticket emails will be sent to attendee email addresses.');
-      }
-    });
   }
 
-  tryAlternativeGmailConfig() {
-    this.transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: process.env.EMAIL_USER,
-        pass: process.env.EMAIL_PASS,
-      },
-      tls: {
-        rejectUnauthorized: false,
-        ciphers: 'SSLv3',
-      },
-    });
+  isConfigured() {
+    return Boolean(this.apiKey && this.senderEmail);
+  }
 
-    this.transporter.verify((error, success) => {
-      if (error) {
-        console.error('Alternative Gmail config also failed:', error.message);
-        console.log('Please verify the app password setup.');
-      } else {
-        console.log('Alternative Gmail configuration successful:', success);
-      }
+  async sendViaBrevo({ to, subject, html, text, attachments = [] }) {
+    if (!this.isConfigured()) throw new Error('Brevo email service is not configured');
+    const payload = {
+      sender: { name: this.senderName, email: this.senderEmail },
+      to: [{ email: to }], subject, htmlContent: html, textContent: text,
+      ...(attachments.length ? { attachment: attachments } : {}),
+    };
+    const response = await axios.post('https://api.brevo.com/v3/smtp/email', payload, {
+      headers: { 'api-key': this.apiKey, accept: 'application/json', 'content-type': 'application/json' },
+      timeout: 20000,
     });
+    return response.data;
   }
 
   async sendTicketEmail(booking, event, user) {
     try {
-      if (!this.transporter) {
+      if (!this.isConfigured()) {
         console.log('Email service not configured. Skipping email send.');
         return {
           success: false,
@@ -151,25 +104,11 @@ class EmailService {
       const emailHtml = this.generateEmailHTML(booking, event, user);
       const emailText = this.generateEmailText(booking, event, user);
 
-      const mailOptions = {
-        from: {
-          name: 'EventHub',
-          address: process.env.EMAIL_USER,
-        },
-        to: user.email,
-        subject: emailSubject,
-        text: emailText,
-        html: emailHtml,
-        attachments: [
-          {
-            filename: pdfResult.fileName,
-            path: pdfResult.filePath,
-            contentType: 'application/pdf',
-          },
-        ],
-      };
-
-      const result = await this.transporter.sendMail(mailOptions);
+      const pdfBuffer = await fs.promises.readFile(pdfResult.filePath);
+      const result = await this.sendViaBrevo({
+        to: user.email, subject: emailSubject, text: emailText, html: emailHtml,
+        attachments: [{ name: pdfResult.fileName, content: pdfBuffer.toString('base64') }],
+      });
       console.log('Ticket email sent successfully:', result.messageId);
 
       setTimeout(() => {
@@ -186,17 +125,17 @@ class EmailService {
         fileName: pdfResult.fileName,
       };
     } catch (error) {
-      console.error('Error sending ticket email:', error);
+      console.error('Error sending ticket email:', error.response?.data || error.message);
       return {
         success: false,
-        error: error.message,
+        error: error.response?.data?.message || error.message,
       };
     }
   }
 
   async sendPasswordResetEmail(user, resetLink) {
     try {
-      if (!this.transporter) {
+      if (!this.isConfigured()) {
         console.log(
           'Password reset email skipped because transporter is not configured.'
         );
@@ -206,35 +145,24 @@ class EmailService {
         };
       }
 
-      const mailOptions = {
-        from: {
-          name: 'EventHub',
-          address: process.env.EMAIL_USER,
-        },
+      const resetHtml = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1f2937;">
+          <h2 style="color: #4f46e5;">Reset Your Password</h2>
+          <p>Hello ${escapeHtml(user.name)},</p>
+          <p>Humne aapke account ke liye password reset request receive ki hai.</p>
+          <p><a href="${escapeHtml(resetLink)}">Reset Password</a></p>
+          <p>Ye link 30 minutes mein expire ho jayega.</p>
+        </div>
+      `;
+      const result = await this.sendViaBrevo({
         to: user.email,
         subject: 'EventHub Password Reset',
-        text: `Hello ${user.name},\n\nUse this link to reset your password: ${resetLink}\n\nThis link expires in 30 minutes.`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1f2937;">
-            <h2 style="color: #4f46e5;">Reset Your Password</h2>
-            <p>Hello ${escapeHtml(user.name)},</p>
-            <p>Humne aapke account ke liye password reset request receive ki hai.</p>
-            <p>
-              <a href="${resetLink}" style="display: inline-block; padding: 12px 20px; border-radius: 8px; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: bold;">
-                Reset Password
-              </a>
-            </p>
-            <p>Agar button work na kare to ye link open karo:</p>
-            <p><a href="${resetLink}">${resetLink}</a></p>
-            <p>Ye link 30 minutes mein expire ho jayega.</p>
-          </div>
-        `,
-      };
-
-      const result = await this.transporter.sendMail(mailOptions);
+        text: `Hello ${user.name},\\n\\nUse this link to reset your password: ${resetLink}\\n\\nThis link expires in 30 minutes.`,
+        html: resetHtml,
+      });
       return { success: true, messageId: result.messageId };
     } catch (error) {
-      console.error('Error sending password reset email:', error);
+      console.error('Error sending password reset email:', error.response?.data || error.message);
       return { success: false, error: error.message };
     }
   }
@@ -697,20 +625,16 @@ Thank you for choosing EventHub.
 
   async sendTestEmail(toEmail) {
     try {
-      const mailOptions = {
-        from: {
-          name: 'EventHub',
-          address: process.env.EMAIL_USER,
-        },
-        to: toEmail,
-        subject: 'EventHub Email Test',
+      if (!this.isConfigured()) return { success: false, error: 'Brevo email service is not configured' };
+      const result = await this.sendViaBrevo({
+        to: toEmail, subject: 'EventHub Email Test',
         html: '<h1>Email service is working!</h1><p>This is a test email from EventHub.</p>',
-      };
-
-      const result = await this.transporter.sendMail(mailOptions);
+        text: 'Email service is working! This is a test email from EventHub.',
+      });
       return { success: true, messageId: result.messageId };
     } catch (error) {
-      return { success: false, error: error.message };
+      console.error('Error sending test email:', error.response?.data || error.message);
+      return { success: false, error: error.response?.data?.message || error.message };
     }
   }
 }
